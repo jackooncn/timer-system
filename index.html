@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>账号倒计时管理</title>
+<style>
+*{box-sizing:border-box;font-family:"微软雅黑","Microsoft YaHei",sans-serif;}
+body{background:#f5f5f5;padding:8px;margin:0;}
+.operate{margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;}
+button{padding:4px 10px;font-size:13px;cursor:pointer;border:none;border-radius:3px;color:#fff;}
+.main-btn{background:#2b7cd3;}
+.del-btn{background:#d03030;}
+.time-btn{background:#449944;margin-left:4px;}
+.refresh-btn{background:#888;}
+table{width:100%;border-collapse:collapse;background:#fff;}
+th,td{border:1px solid #ccc;padding:6px;text-align:center;font-size:13px;}
+th{background:#e8e8e8;}
+input,select{padding:4px;font-size:13px;border:1px solid #bbb;border-radius:3px;}
+.wrap-input{display:flex;align-items:center;justify-content:center;gap:4px;}
+.wrap-input input{width:100%;min-width:90px;}
+.running{color:#00a846;font-weight:bold;}
+.expire{color:#e02020;font-weight:bold;}
+.end-time{color:#2255bb;}
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:8px 16px;border-radius:4px;font-size:13px;z-index:9999;display:none;}
+.status-bar{font-size:12px;color:#666;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;}
+.loading{color:#2b7cd3;}
+.err{color:#e02020;}
+.lock-pad{position:fixed;inset:0;background:#f5f5f5;display:none;align-items:center;justify-content:center;z-index:9998;}
+.lock-box{background:#fff;padding:30px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,0.1);width:300px;}
+.lock-box h3{margin-top:0;}
+.lock-box input{width:100%;padding:8px;margin:8px 0;border:1px solid #ccc;border-radius:4px;font-size:14px;}
+.lock-box button{width:100%;padding:10px;background:#2b7cd3;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px;}
+.lock-hint{font-size:12px;color:#888;margin-top:8px;}
+@media (max-width:768px){
+  body{padding:4px;}
+  th,td{padding:4px;font-size:12px;}
+  input,select{font-size:12px;padding:3px;}
+  .operate button{font-size:12px;padding:5px 8px;}
+}
+</style>
+</head>
+<body>
+
+<div class="operate">
+    <div>
+        <button class="main-btn" onclick="addRow()">新增账号条目</button>
+        <button class="refresh-btn" onclick="loadData()">刷新数据</button>
+    </div>
+    <div id="authArea" style="display:none;">
+        <button class="refresh-btn" onclick="logout()">退出登录</button>
+    </div>
+</div>
+<div class="status-bar">
+    <span id="statusBar">初始化中...</span>
+    <span id="userBar"></span>
+</div>
+<table id="tableList">
+    <thead>
+        <tr>
+            <th>序号</th>
+            <th>账号ID</th>
+            <th>状态</th>
+            <th>来源</th>
+            <th>游戏ID</th>
+            <th>需求</th>
+            <th>天数</th>
+            <th>开始时间</th>
+            <th>结束时间</th>
+            <th>剩余时间</th>
+            <th>激活码</th>
+            <th>操作</th>
+        </tr>
+    </thead>
+    <tbody></tbody>
+</table>
+<div class="toast" id="toast"></div>
+
+<!-- 登录密码弹窗 -->
+<div class="lock-pad" id="lockPad">
+    <div class="lock-box">
+        <h3>🔒 请输入密码</h3>
+        <input type="password" id="lockInput" placeholder="访问密码" onkeydown="if(event.key==='Enter')doLogin()">
+        <button onclick="doLogin()">进入</button>
+        <div class="lock-hint">固定密码模式（首次使用会保存到 Vercel KV）</div>
+    </div>
+</div>
+
+<script>
+// ============= 配置 =============
+// 启用密码保护（首次需要设置密码，之后需要密码才能用）
+const USE_PASSWORD = true;
+
+// 数据存储 key
+const DATA_KEY = 'timer_items_v1';
+const PASSWORD_KEY = 'app_password_v1';
+
+let dataList = [];
+let timer = null;
+const sourceColorMap = {
+    "咸鱼1": "#000000",
+    "咸鱼2": "#0066dd",
+    "咸鱼3": "#ff59a8",
+    "VX": "#00a63f"
+};
+
+function formatDateTime(dateObj){
+    if(!dateObj || isNaN(dateObj.getTime())) return "--";
+    const y = dateObj.getFullYear();
+    const m = String(dateObj.getMonth()+1).padStart(2,'0');
+    const d = String(dateObj.getDate()).padStart(2,'0');
+    const h = String(dateObj.getHours()).padStart(2,'0');
+    const mi = String(dateObj.getMinutes()).padStart(2,'0');
+    return `${y}-${m}-${d} ${h}:${mi}`;
+}
+
+function showToast(msg, isErr=false){
+    const t = document.getElementById('toast');
+    t.innerText = msg;
+    t.style.background = isErr ? '#d03030' : '#333';
+    t.style.display = 'block';
+    clearTimeout(t._timer);
+    t._timer = setTimeout(()=> t.style.display='none', 2500);
+}
+
+function setStatus(msg, type=''){
+    const el = document.getElementById('statusBar');
+    el.innerText = msg;
+    el.className = type === 'loading' ? 'loading'
+                  : type === 'err' ? 'err' : '';
+}
+
+function escapeHtml(s){
+    return String(s||'').replace(/[&<>"']/g, c => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    })[c]);
+}
+
+// 简易 hash（前端 hash，不用于安全场景只用于校验）
+function hashPwd(pwd){
+    let h = 0;
+    for(let i=0;i<pwd.length;i++){
+        h = ((h<<5)-h) + pwd.charCodeAt(i);
+        h |= 0;
+    }
+    return 'h_' + Math.abs(h).toString(36);
+}
+
+// 调用后端 API
+async function api(action, payload){
+    const res = await fetch('/api/data?action=' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {})
+    });
+    if(!res.ok){
+        const err = await res.json().catch(()=>({error:'请求失败'}));
+        throw new Error(err.error || 'HTTP ' + res.status);
+    }
+    return res.json();
+}
+
+// 登录
+async function doLogin(){
+    const pwd = document.getElementById('lockInput').value;
+    if(!pwd){
+        showToast('请输入密码', true);
+        return;
+    }
+    try{
+        const res = await api('login', { password: pwd });
+        if(res.ok){
+            document.getElementById('lockPad').style.display = 'none';
+            document.getElementById('userBar').innerText = '🔓 已登录';
+            document.getElementById('authArea').style.display = 'block';
+            await loadData();
+        } else {
+            showToast(res.error || '密码错误', true);
+        }
+    }catch(e){
+        showToast('登录失败：' + e.message, true);
+    }
+}
+
+function logout(){
+    document.getElementById('lockPad').style.display = 'flex';
+    document.getElementById('authArea').style.display = 'none';
+    document.getElementById('userBar').innerText = '';
+    document.getElementById('lockInput').value = '';
+    dataList = [];
+    document.querySelector('#tableList tbody').innerHTML = '';
+}
+
+// 检查是否需要登录
+async function checkAuth(){
+    if(!USE_PASSWORD){
+        document.getElementById('userBar').innerText = '🌐 公开模式';
+        return false;
+    }
+    try{
+        const res = await api('checkAuth', {});
+        if(res.needSetup){
+            // 首次使用，提示设置密码
+            const pwd = prompt('🎉 首次使用，请设置一个管理密码：\n（记住它，关闭浏览器后还需要输入）');
+            if(pwd){
+                await api('setup', { password: pwd });
+                alert('✅ 密码已设置！现在使用你刚才输入的密码');
+                document.getElementById('lockPad').style.display = 'none';
+                document.getElementById('userBar').innerText = '🔓 已登录';
+                document.getElementById('authArea').style.display = 'block';
+                return false;
+            } else {
+                document.getElementById('lockPad').style.display = 'flex';
+                return true;
+            }
+        } else {
+            document.getElementById('lockPad').style.display = 'flex';
+            return true;
+        }
+    }catch(e){
+        showToast('认证失败：' + e.message, true);
+        return true;
+    }
+}
+
+async function loadData(){
+    setStatus('加载中...', 'loading');
+    try{
+        const res = await api('get', {});
+        dataList = (res.data || []).map(it => ({
+            _id: it._id,
+            accId: it.accId || '',
+            source: it.source || '咸鱼1',
+            gameId: it.gameId || '',
+            demand: it.demand || '躲猫猫',
+            day: it.day || 0,
+            startTime: it.startTime || '',
+            code: it.code || ''
+        }));
+        renderTable();
+        setStatus(`✓ 已加载 ${dataList.length} 条 · 最近更新 ${new Date().toLocaleTimeString()}`);
+    }catch(e){
+        setStatus('✗ 加载失败：' + e.message, 'err');
+    }
+}
+
+function renderTable(){
+    const tbody = document.querySelector("#tableList tbody");
+    tbody.innerHTML = "";
+    dataList.forEach((item,index)=>{
+        const selectTextColor = sourceColorMap[item.source] || "#000";
+        const tr = document.createElement("tr");
+        tr.dataset.id = item._id;
+        tr.dataset.index = index;
+        tr.innerHTML = `
+            <td>${index + 1}</td>
+            <td><input style="width:100px;" value="${escapeHtml(item.accId)}" onchange="updateVal('${item._id}','accId',this.value)"></td>
+            <td class="statusCell">未使用</td>
+            <td>
+                <select style="color:${selectTextColor};" onchange="updateVal('${item._id}','source',this.value)">
+                    <option style="color:#000;" value="咸鱼1" ${item.source==='咸鱼1'?'selected':''}>咸鱼1</option>
+                    <option style="color:#0066dd;" value="咸鱼2" ${item.source==='咸鱼2'?'selected':''}>咸鱼2</option>
+                    <option style="color:#ff59a8;" value="咸鱼3" ${item.source==='咸鱼3'?'selected':''}>咸鱼3</option>
+                    <option style="color:#00a63f;" value="VX" ${item.source==='VX'?'selected':''}>VX</option>
+                </select>
+            </td>
+            <td><input style="width:100px;" value="${escapeHtml(item.gameId)}" onchange="updateVal('${item._id}','gameId',this.value)"></td>
+            <td><input style="width:80px;" value="${escapeHtml(item.demand)}" onchange="updateVal('${item._id}','demand',this.value)"></td>
+            <td><input type="number" style="width:60px;" value="${item.day}" onchange="updateVal('${item._id}','day',this.value)"></td>
+            <td class="wrap-input">
+                <input value="${escapeHtml(item.startTime)}" onchange="updateVal('${item._id}','startTime',this.value)">
+                <button class="time-btn" onclick="fillNowTime('${item._id}')">当前时间</button>
+            </td>
+            <td class="end-time-cell end-time">--</td>
+            <td class="timeCell">00:00:00</td>
+            <td><input value="${escapeHtml(item.code)}" onchange="updateVal('${item._id}','code',this.value)"></td>
+            <td><button class="del-btn" onclick="delRow('${item._id}')">删除</button></td>
+        `;
+        tbody.appendChild(tr);
+    });
+}
+
+async function updateVal(id, key, val){
+    try{
+        const value = (key === 'day') ? (Number(val) || 0) : val;
+        await api('update', { id, key, value });
+        const idx = dataList.findIndex(it => it._id === id);
+        if(idx >= 0) dataList[idx][key] = value;
+    }catch(e){
+        showToast('保存失败：' + e.message, true);
+    }
+}
+
+async function fillNowTime(id){
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth()+1).padStart(2,'0');
+    const d = String(now.getDate()).padStart(2,'0');
+    const h = String(now.getHours()).padStart(2,'0');
+    const mi = String(now.getMinutes()).padStart(2,'0');
+    const timeStr = `${y}-${m}-${d} ${h}:${mi}`;
+    await updateVal(id, 'startTime', timeStr);
+    const idx = dataList.findIndex(it => it._id === id);
+    if(idx >= 0) dataList[idx].startTime = timeStr;
+}
+
+function parseStartDateTime(inputStr){
+    let val = (inputStr||'').trim();
+    if(!val) return null;
+    if(/^\d+$/.test(val)){
+        const h = parseInt(val);
+        const date = new Date();
+        date.setHours(h,0,0,0);
+        return date;
+    }
+    return new Date(val);
+}
+
+async function addRow(){
+    try{
+        const res = await api('add', {
+            item: {
+                accId: '',
+                source: '咸鱼1',
+                gameId: '',
+                demand: '躲猫猫',
+                day: 0,
+                startTime: '',
+                code: ''
+            }
+        });
+        await loadData();
+        showToast('已新增');
+    }catch(e){
+        showToast('新增失败：' + e.message, true);
+    }
+}
+
+async function delRow(id){
+    if(!confirm("确定要删除这条账号记录吗？删除后无法恢复！")) return;
+    try{
+        await api('delete', { id });
+        await loadData();
+        showToast('已删除');
+    }catch(e){
+        showToast('删除失败：' + e.message, true);
+    }
+}
+
+function refreshAllTime(){
+    const rows = document.querySelectorAll("#tableList tbody tr");
+    rows.forEach(row=>{
+        const idx = Number(row.dataset.index);
+        const item = dataList[idx];
+        if(!item) return;
+        const dayNum = Number(item.day);
+        const timeInput = (item.startTime||'').trim();
+        const statusCell = row.querySelector(".statusCell");
+        const timeCell = row.querySelector(".timeCell");
+        const endCell = row.querySelector(".end-time-cell");
+        if(isNaN(dayNum) || dayNum <=0 || timeInput === ""){
+            timeCell.innerText="00:00:00";
+            timeCell.className="timeCell expire";
+            statusCell.innerText = "未使用";
+            statusCell.className = "statusCell expire";
+            endCell.innerText = "--";
+            return;
+        }
+        const startTime = parseStartDateTime(timeInput);
+        if(!startTime || isNaN(startTime.getTime())){
+            timeCell.innerText="格式错误";
+            timeCell.className="timeCell expire";
+            statusCell.innerText = "未使用";
+            statusCell.className = "statusCell expire";
+            endCell.innerText = "--";
+            return;
+        }
+        const totalMs = (dayNum*24 - 2)*3600*1000;
+        const endTime = new Date(startTime.getTime() + totalMs);
+        endCell.innerText = formatDateTime(endTime);
+        const now = Date.now();
+        let diffSec = Math.floor((endTime - now)/1000);
+        if(diffSec <=0){
+            diffSec=0;
+            timeCell.className="timeCell expire";
+            statusCell.innerText = "未使用";
+            statusCell.className = "statusCell expire";
+        }else{
+            timeCell.className="timeCell running";
+            statusCell.innerText = "使用中";
+            statusCell.className = "statusCell running";
+        }
+        const hh = Math.floor(diffSec/3600).toString().padStart(2,"0");
+        const mm = Math.floor(diffSec%3600/60).toString().padStart(2,"0");
+        const ss = (diffSec%60).toString().padStart(2,"0");
+        timeCell.innerText = `${hh}:${mm}:${ss}`;
+    });
+}
+
+// 初始化
+(async function init(){
+    const needAuth = await checkAuth();
+    if(!needAuth){
+        await loadData();
+        refreshAllTime();
+        timer = setInterval(refreshAllTime,1000);
+        setInterval(loadData, 30000);
+    }
+})();
+</script>
+</body>
+</html>
